@@ -1,0 +1,40 @@
+<idea-plugin>
+  <id>io.github.aaronheno.binaryjson</id>
+  <name>MessagePack, CBOR &amp; BSON Viewer</name>
+  <vendor>Aaronheno</vendor>
+  <description><![CDATA[
+    <p>Opens MessagePack, CBOR and BSON files as a read-only tree and as pretty-printed JSON text, in any JetBrains IDE.</p>
+    <ul>
+      <li><b>MessagePack</b> (<code>.msgpack</code>, <code>.mpk</code>): every wire format, including str/bin, extension
+      types and the timestamp extension (type -1), shown as an ISO date-time.</li>
+      <li><b>CBOR</b> (<code>.cbor</code>, RFC 8949): all major types, indefinite lengths, half/single/double floats,
+      simple values and tags. Tags 0/1 (date-time), 2/3 (bignum), 32 (URI), 37 (UUID) and 55799 (self-describe) are
+      decoded; other tags show their number and raw content.</li>
+      <li><b>BSON</b> (<code>.bson</code>): every element type of the current spec, including Decimal128, ObjectId,
+      dates, binary subtypes (UUIDs shown as text), regex, timestamp, int64, min/max key and the deprecated types.</li>
+      <li>Files that hold several values back to back (MessagePack streams, CBOR sequences, mongodump output) are
+      shown as a sequence.</li>
+      <li>Each tree row shows the key, value, wire type, byte offset and length, for debugging encoders. Right-click
+      to copy a value, its JSON path, or the item as JSON. The filter field narrows the tree by key or value.</li>
+      <li>Malformed or truncated files show everything decoded up to the error, and the byte offset where it failed.</li>
+    </ul>
+    <p>Not supported: editing or saving; detecting the format from content (the file extension decides); other file
+    extensions. The JSON text is an approximation: values JSON cannot hold are written in MongoDB extended-JSON style,
+    and non-string map keys become strings. Legacy BSON UUIDs (subtype 3) are shown in stored byte order. Large files are
+    decoded up to 200,000 items or 32 MB of values, single strings and binaries keep their first 64 KB, and the JSON text
+    stops at 2,000,000 characters; the viewer says when a limit applies.</p>
+  ]]></description>
+  <change-notes><![CDATA[
+    <p>0.1.0: first release. Read-only tree and JSON views for MessagePack, CBOR and BSON files.</p>
+  ]]></change-notes>
+  <depends>com.intellij.modules.platform</depends>
+  <extensions defaultExtensionNs="com.intellij">
+    <fileType name="MessagePack" implementationClass="io.github.aaronheno.binaryjson.BinaryJsonFileType"
+              fieldName="MSGPACK" extensions="msgpack;mpk"/>
+    <fileType name="CBOR" implementationClass="io.github.aaronheno.binaryjson.BinaryJsonFileType"
+              fieldName="CBOR" extensions="cbor"/>
+    <fileType name="BSON" implementationClass="io.github.aaronheno.binaryjson.BinaryJsonFileType"
+              fieldName="BSON" extensions="bson"/>
+    <fileEditorProvider implementation="io.github.aaronheno.binaryjson.ViewerProvider"/>
+  </extensions>
+</idea-plugin>
