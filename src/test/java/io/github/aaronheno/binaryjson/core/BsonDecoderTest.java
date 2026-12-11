@@ -154,6 +154,17 @@ public class BsonDecoderTest {
   }
 
   @Test
+  public void longNamesAndPatternsAreMarkedAsClipped() {
+    byte[] longText = new byte[70_000];
+    Arrays.fill(longText, (byte) 'k');
+    Node d = bson(doc(concat(hex("0a"), longText, hex("00"), hex("0b 72 00"), longText, hex("00 00")))).root();
+    String key = d.children.get(0).key;
+    assertEquals(Decoder.MAX_KEEP + 1, key.length());
+    assertTrue(key.endsWith(Decoder.CLIP));
+    assertTrue(get(d, "r").text.endsWith(Decoder.CLIP + "/"));
+  }
+
+  @Test
   public void deepNestingIsCapped() {
     byte[] d = doc("");
     for (int i = 0; i < 300; i++) d = doc(concat(hex("03 61 00"), d));

@@ -1,6 +1,9 @@
 package io.github.aaronheno.binaryjson;
 
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.actionSystem.ActionUpdateThread;
+import com.intellij.openapi.actionSystem.AnAction;
+import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.DefaultActionGroup;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.editor.Document;
@@ -58,11 +61,21 @@ import javax.swing.tree.TreePath;
 final class ViewerPanel extends JPanel {
   // shortcut: JSON text is cut at 2M characters to keep the editor responsive, page it if people need the full text
   static final int MAX_JSON_CHARS = 2_000_000;
+  // shortcut: the tree lists the first 10,000 children of a container because JTree sizes every row on the UI thread
+  // (200,000 rows froze it for seconds), page the rest in if people need them in the tree
+  static final int MAX_ROWS = 10_000;
+  // shortcut: opening and each filter keystroke expand at most 20,000 rows for the same reason, expand the rest lazily if
+  // people want more open at once
+  private static final int EXPAND_ROWS = 20_000;
+  // each expandPath costs time in proportion to the rows already open: 10,000 one-item containers took 3.7 s
+  private static final int EXPAND_PATHS = 400;
 
   record Loaded(Decoder.Result result, String json, boolean jsonComplete) {}
 
   final Loaded loaded;
   final Tree tree;
+  /** The tree's right-click actions. */
+  final DefaultActionGroup actions = new DefaultActionGroup();
   private final Node root;
   private final JBLabel status = new JBLabel(" ");
 
@@ -98,7 +111,7 @@ final class ViewerPanel extends JPanel {
     Decoder.Result r = loaded.result();
     root = r.root();
 
-    tree = new Tree(new NodeModel(root, null));
+    tree = new Tree(new NodeModel(root, null, loaded.jsonComplete()));
     tree.setCellRenderer(new Renderer());
     tree.setShowsRootHandles(true);
     tree.addTreeSelectionListener(e -> showDetails());
@@ -178,16 +191,36 @@ final class ViewerPanel extends JPanel {
 
   // shortcut: Copy Value copies the shown text, so strings and binaries over 64 KB come out clipped, re-read the bytes by offset if asked
   private void installActions() {
-    DefaultActionGroup group = new DefaultActionGroup();
-    group.add(DumbAwareAction.create("Copy Value", e -> copy(n -> n.kind == Node.Kind.SCALAR || n.text != null ? n.text : Json.pretty(n, MAX_JSON_CHARS))));
-    group.add(DumbAwareAction.create("Copy JSON Path", e -> copy(n -> Json.path(selectedPath()))));
-    group.add(DumbAwareAction.create("Copy as JSON", e -> copy(n -> Json.pretty(n, MAX_JSON_CHARS))));
-    PopupHandler.installFollowingSelectionTreePopup(tree, group, "BinaryJsonViewer");
+    actions.add(copyAction("Copy Value", n -> n.kind == Node.Kind.SCALAR || n.text != null ? n.text : Json.pretty(n, MAX_JSON_CHARS)));
+    actions.add(copyAction("Copy JSON Path", n -> Json.path(selectedPath())));
+    actions.add(copyAction("Copy as JSON", n -> Json.pretty(n, MAX_JSON_CHARS)));
+    PopupHandler.installFollowingSelectionTreePopup(tree, actions, "BinaryJsonViewer");
+  }
+
+  /** Enabled only when an item is selected: the "more" row has nothing to copy. */
+  private AnAction copyAction(String text, Function<Node, String> what) {
+    return new DumbAwareAction(text) {
+      @Override
+      public ActionUpdateThread getActionUpdateThread() {
+        return ActionUpdateThread.EDT; // reads the tree selection
+      }
+
+      @Override
+      public void update(AnActionEvent e) {
+        e.getPresentation().setEnabled(!selectedPath().isEmpty());
+      }
+
+      @Override
+      public void actionPerformed(AnActionEvent e) {
+        copy(what);
+      }
+    };
   }
 
   private List<Node> selectedPath() {
     TreePath p = tree.getSelectionPath();
-    return p == null ? List.of() : Arrays.stream(p.getPath()).map(Node.class::cast).toList();
+    // the "more" row is not an item: nothing to show or copy
+    return p == null || !(p.getLastPathComponent() instanceof Node) ? List.of() : Arrays.stream(p.getPath()).map(Node.class::cast).toList();
   }
 
   private void copy(Function<Node, String> what) {
@@ -213,7 +246,7 @@ final class ViewerPanel extends JPanel {
       visible = new IdentityHashMap<>();
       mark(root, query, visible);
     }
-    tree.setModel(new NodeModel(root, visible));
+    tree.setModel(new NodeModel(root, visible, loaded.jsonComplete()));
     expand(query.isEmpty() ? 2 : Integer.MAX_VALUE);
     status.setText(visible != null && visible.isEmpty() && !matches(root, query) ? "No matches" : " ");
   }
@@ -243,27 +276,48 @@ final class ViewerPanel extends JPanel {
   }
 
   private void expand(int levels) {
-    expand(new TreePath(root), levels, new int[] {400});
+    expand(new TreePath(root), levels, new int[] {EXPAND_ROWS, EXPAND_PATHS});
   }
 
+  /** budget[0] is the rows expanding may still add (the root always fits: at most MAX_ROWS + 1), budget[1] the containers it may still open. */
   private void expand(TreePath path, int levels, int[] budget) {
-    if (levels <= 0 || budget[0]-- <= 0) return;
-    tree.expandPath(path);
     NodeModel m = (NodeModel) tree.getModel();
     Node n = (Node) path.getLastPathComponent();
+    int rows = m.getChildCount(n);
+    if (levels <= 0 || rows > budget[0] || budget[1] <= 0) return;
+    budget[0] -= rows;
+    budget[1]--;
+    tree.expandPath(path);
     int next = n.kind == Node.Kind.TAG ? levels : levels - 1; // a tag wrapper does not use up a level
     for (Node c : m.kids(n)) {
-      if (budget[0] <= 0) return;
+      if (budget[0] <= 0 || budget[1] <= 0) return;
       if (!m.isLeaf(c)) expand(path.pathByAddingChild(c), next, budget);
     }
   }
 
+  /** The last row of a container with more than MAX_ROWS children in view, standing in for the count left out. */
+  private record More(Node parent, int count, boolean jsonComplete) {
+    @Override
+    public String toString() {
+      String what = parent.kind == Node.Kind.MAP ? (count == 1 ? "entry" : "entries") : (count == 1 ? "item" : "items");
+      return String.format("\u2026 %,d more %s, not listed in the tree. ", count, what) + (jsonComplete ? "The JSON text shows them all."
+          : String.format("The JSON text shows those within its first %,d characters.", MAX_JSON_CHARS));
+    }
+  }
+
   /** Immutable tree model straight over the decoded nodes; visible restricts children while filtering. */
-  private record NodeModel(Node root, Map<Node, List<Node>> visible) implements TreeModel {
-    List<Node> kids(Object o) {
-      Node n = (Node) o;
+  private record NodeModel(Node root, Map<Node, List<Node>> visible, boolean jsonComplete) implements TreeModel {
+    /** Every child in this view, listed or not. */
+    private List<Node> all(Object o) {
+      if (!(o instanceof Node n)) return List.of();
       if (visible != null) return visible.getOrDefault(n, List.of());
       return n.children == null ? List.of() : n.children;
+    }
+
+    /** The children listed as rows, before any More row. */
+    List<Node> kids(Object o) {
+      List<Node> all = all(o);
+      return all.size() > MAX_ROWS ? all.subList(0, MAX_ROWS) : all;
     }
 
     @Override
@@ -273,17 +327,18 @@ final class ViewerPanel extends JPanel {
 
     @Override
     public Object getChild(Object parent, int index) {
-      return kids(parent).get(index);
+      List<Node> all = all(parent);
+      return index < MAX_ROWS ? all.get(index) : new More((Node) parent, all.size() - MAX_ROWS, jsonComplete);
     }
 
     @Override
     public int getChildCount(Object parent) {
-      return kids(parent).size();
+      return Math.min(all(parent).size(), MAX_ROWS + 1);
     }
 
     @Override
     public boolean isLeaf(Object node) {
-      return kids(node).isEmpty();
+      return all(node).isEmpty();
     }
 
     @Override
@@ -291,6 +346,7 @@ final class ViewerPanel extends JPanel {
 
     @Override
     public int getIndexOfChild(Object parent, Object child) {
+      if (child instanceof More m) return m.parent() == parent && m.count() == all(parent).size() - MAX_ROWS ? MAX_ROWS : -1;
       return kids(parent).indexOf(child);
     }
 
@@ -304,6 +360,10 @@ final class ViewerPanel extends JPanel {
   private static final class Renderer extends ColoredTreeCellRenderer {
     @Override
     public void customizeCellRenderer(JTree tree, Object value, boolean selected, boolean expanded, boolean leaf, int row, boolean hasFocus) {
+      if (value instanceof More) {
+        append(value.toString(), SimpleTextAttributes.GRAYED_ATTRIBUTES);
+        return;
+      }
       if (!(value instanceof Node n)) return;
       String key = n.index >= 0 ? "[" + n.index + "]" : n.key;
       if (key != null) append(clip(key) + ": ", SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES);

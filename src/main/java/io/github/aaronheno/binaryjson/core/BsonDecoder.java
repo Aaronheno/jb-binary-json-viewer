@@ -4,7 +4,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 
 /** BSON 1.1 (https://bsonspec.org/spec.html), including the deprecated element types. Several documents back to back are a sequence. */
@@ -158,14 +157,15 @@ final class BsonDecoder extends Decoder {
   private String cstring(long end) throws IOException {
     long start = in.pos();
     ByteArrayOutputStream b = new ByteArrayOutputStream();
+    long n = 0;
     while (true) {
       if (in.pos() >= end) throw new DecodeException(start, "name has no terminating zero byte inside its document");
       int c = in.u8();
       if (c == 0) break;
-      if (b.size() < MAX_KEEP) b.write(c);
+      if (n++ < MAX_KEEP) b.write(c);
     }
     charge(b.size(), start);
-    return b.toString(StandardCharsets.UTF_8);
+    return utf8(b.toByteArray(), n); // marks a clipped name or pattern like any other clipped string
   }
 
   /** IEEE 754-2008 decimal128 (binary integer decimal) to the string form of the BSON Decimal128 spec. */
